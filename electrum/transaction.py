@@ -47,7 +47,7 @@ from .util import to_bytes, bfh, chunks, is_hex_str, parse_max_spend
 from .bitcoin import (
     TYPE_ADDRESS, TYPE_SCRIPT, hash_160, hash160_to_p2sh, hash160_to_p2pkh, hash_to_segwit_addr, var_int,
     TOTAL_COIN_SUPPLY_LIMIT_IN_BTC, COIN, opcodes, base_decode, base_encode, construct_witness, construct_script,
-    taproot_tweak_seckey
+    taproot_tweak_seckey, witness_push
 )
 from .crypto import sha256d, sha256
 from .logging import get_logger
@@ -1075,6 +1075,9 @@ class Transaction:
         if txin.is_segwit():
             if txin.is_taproot():
                 scache = sighash_cache.get_witver1_data_for_tx(self)
+                # tapscript (script-path) spends commit to the leaf being executed (bip-0342)
+                tap_leaf_script = getattr(txin, 'tap_leaf_script', None)  # type: Optional[bytes]
+                ext_flag = 0 if tap_leaf_script is None else 1
                 sighash_epoch = b"\x00"
                 hash_type = int.to_bytes(sighash, length=1, byteorder="little", signed=False)
                 # txdata
@@ -1090,7 +1093,7 @@ class Transaction:
                     preimage_txdata += scache.sha_outputs
                 # inputdata
                 preimage_inputdata = bytearray()
-                spend_type = bytes([0])  # (ext_flag * 2) + annex_present
+                spend_type = bytes([ext_flag * 2])  # (ext_flag * 2) + annex_present
                 preimage_inputdata += spend_type
                 if sighash & 0x80 == Sighash.ANYONECANPAY:
                     preimage_inputdata += txin.prevout.serialize_to_network()
@@ -1109,7 +1112,16 @@ class Transaction:
                         raise Exception("Using SIGHASH_SINGLE without a corresponding output") from None
                     # note: we could cache this to avoid some potential DOS vectors:
                     preimage_outputdata += sha256(txout.serialize_to_network())
-                return bytes(sighash_epoch + hash_type + preimage_txdata + preimage_inputdata + preimage_outputdata)
+                # bip-0342 common signature message extension
+                preimage_ext = bytearray()
+                if tap_leaf_script is not None:
+                    tapleaf_hash = bip340_tagged_hash(
+                        b"TapLeaf", bytes([0xc0]) + witness_push(tap_leaf_script))
+                    preimage_ext += tapleaf_hash
+                    preimage_ext += bytes([0x00])  # key_version
+                    preimage_ext += b"\xff\xff\xff\xff"  # codesep_pos
+                return bytes(sighash_epoch + hash_type + preimage_txdata + preimage_inputdata
+                             + preimage_outputdata + preimage_ext)
             else:  # segwit (witness v0)
                 scache = sighash_cache.get_witver0_data_for_tx(self)
                 if not (sighash & Sighash.ANYONECANPAY):
@@ -1665,6 +1677,9 @@ class PartialTxInput(TxInput, PSBTSection):
         self.redeem_script = None  # type: Optional[bytes]
         self.witness_script = None  # type: Optional[bytes]
         self.tap_merkle_root = None  # type: Optional[bytes]
+        # tapscript being spent, for a taproot script-path spend. affects the sighash.
+        # note: in-memory only, not serialized to PSBT (cf. make_witness)
+        self.tap_leaf_script = None  # type: Optional[bytes]
         self.slip_19_ownership_proof = None  # type: Optional[bytes]
         self._unknown = {}  # type: Dict[bytes, bytes]
 
@@ -2497,10 +2512,14 @@ class PartialTransaction(Transaction):
         txin.validate_data(for_signing=True)
         pre_hash = self.serialize_preimage(txin_index, sighash_cache=sighash_cache)
         if txin.is_taproot():
-            # note: privkey_bytes is the internal key
-            merkle_root = txin.tap_merkle_root or bytes()
-            output_privkey_bytes = taproot_tweak_seckey(privkey_bytes, merkle_root)
-            output_privkey = ecc.ECPrivkey(output_privkey_bytes)
+            if txin.tap_leaf_script is not None:
+                # script-path spend: sign with the key as-is (no TapTweak)
+                output_privkey = ecc.ECPrivkey(privkey_bytes)
+            else:
+                # key-path spend. note: privkey_bytes is the internal key
+                merkle_root = txin.tap_merkle_root or bytes()
+                output_privkey_bytes = taproot_tweak_seckey(privkey_bytes, merkle_root)
+                output_privkey = ecc.ECPrivkey(output_privkey_bytes)
             msg_hash = bip340_tagged_hash(b"TapSighash", pre_hash)
             sig = output_privkey.schnorr_sign(msg_hash)
             sighash = txin.sighash if txin.sighash is not None else Sighash.DEFAULT
