@@ -13,6 +13,9 @@ import electrum_ecc as ecc  # noqa: F401  (forces libsecp init for musig)
 
 from electrum.boltz_v2 import (
     CLAIM_LEAF_INDEX,
+    MuSig2CoSigner,
+    cooperative_keypath_signature,
+    taptweaked_keyagg_cache,
     LEAF_VERSION_TAPSCRIPT,
     REFUND_LEAF_INDEX,
     SwapCreationParams,
@@ -431,3 +434,210 @@ class TestVerifySwapResponse(ElectrumTestCase):
             params, expected_address=addr, expected_swap_tree=swap_tree
         )
         self.assertTrue(tree.is_reverse)
+
+
+# Deterministic swap keypairs for the cooperative-signing tests. The public
+# keys are derived from the secrets, so both sides agree on the aggregate.
+BOLTZ_SECKEY = bytes.fromhex(
+    "b7e151628aed2a6abf7158809cf4f3c762e7160f38b4da56a784d9045190cfef"
+)
+USER_SECKEY = bytes.fromhex(
+    "c90fdaa22168c234c4c6628b80dc1cd129024e088a67cc74020bbea63b14e5c9"
+)
+
+
+class TestCooperativeSigning(ElectrumTestCase):
+    """The happy-path key-path spend: a single 64-byte BIP-340 signature
+    jointly produced by both parties over the TapTweak'd aggregate key."""
+
+    def setUp(self):
+        super().setUp()
+        self.boltz_pub = ecc.ECPrivkey(BOLTZ_SECKEY).get_public_key_bytes(
+            compressed=True
+        )
+        self.user_pub = ecc.ECPrivkey(USER_SECKEY).get_public_key_bytes(
+            compressed=True
+        )
+        # A realistic merkle root from an actual reverse swap tree.
+        self.tree = SwapTreeV2.build(
+            is_reverse=True,
+            preimage_hash=PREIMAGE_HASH,
+            claim_pubkey=self.user_pub,
+            refund_pubkey=self.boltz_pub,
+            locktime=LOCKTIME,
+        )
+        self.merkle_root = self.tree.merkle_root()
+        self.msg32 = sha256(b"a fake bip341 key-path sighash")
+
+    def _output_xonly(self, merkle_root):
+        cache = taptweaked_keyagg_cache(
+            boltz_pubkey=self.boltz_pub,
+            user_pubkey=self.user_pub,
+            merkle_root=merkle_root,
+        )
+        return cache.aggregate_xonly_pubkey()
+
+    def _funding_output_xonly(self):
+        # The x-only key the actual funding output is locked to (independent
+        # derivation via build_funding_output -> taproot_output_script). The
+        # cooperative signature MUST verify against THIS key, not merely against
+        # a self-consistent tweak, or the happy-path spend would be invalid.
+        from electrum.boltz_v2 import build_funding_output
+
+        _internal, output_script = build_funding_output(
+            tree=self.tree, boltz_pubkey=self.boltz_pub, user_pubkey=self.user_pub
+        )
+        assert output_script[0] == 0x51 and output_script[1] == 0x20
+        return output_script[2:34]
+
+    def _verify(self, sig, xonly, msg=None):
+        pub = ecc.ECPubkey(b"\x02" + xonly)
+        return pub.schnorr_verify(sig, msg if msg is not None else self.msg32)
+
+    def test_two_party_signature_verifies_against_output_key(self):
+        boltz = MuSig2CoSigner.create(
+            local_seckey=BOLTZ_SECKEY,
+            boltz_pubkey=self.boltz_pub,
+            user_pubkey=self.user_pub,
+            merkle_root=self.merkle_root,
+            msg32=self.msg32,
+        )
+        user = MuSig2CoSigner.create(
+            local_seckey=USER_SECKEY,
+            boltz_pubkey=self.boltz_pub,
+            user_pubkey=self.user_pub,
+            merkle_root=self.merkle_root,
+            msg32=self.msg32,
+        )
+        boltz_partial = boltz.partial_signature(
+            counterparty_public_nonce=user.public_nonce
+        )
+        user_partial = user.partial_signature(
+            counterparty_public_nonce=boltz.public_nonce
+        )
+        # Either side can aggregate; both must yield the same valid signature.
+        sig_from_user = user.aggregate(
+            counterparty_public_nonce=boltz.public_nonce,
+            counterparty_partial_sig=boltz_partial,
+            counterparty_pubkey=self.boltz_pub,
+            local_partial_sig=user_partial,
+        )
+        sig_from_boltz = boltz.aggregate(
+            counterparty_public_nonce=user.public_nonce,
+            counterparty_partial_sig=user_partial,
+            counterparty_pubkey=self.user_pub,
+            local_partial_sig=boltz_partial,
+        )
+        self.assertEqual(64, len(sig_from_user))
+        self.assertEqual(sig_from_user, sig_from_boltz)
+        self.assertTrue(
+            self._verify(sig_from_user, self._output_xonly(self.merkle_root))
+        )
+        # And crucially against the real funding output key.
+        self.assertTrue(self._verify(sig_from_user, self._funding_output_xonly()))
+        self.assertEqual(self._output_xonly(self.merkle_root), self._funding_output_xonly())
+
+    def test_convenience_helper_matches_and_verifies(self):
+        sig = cooperative_keypath_signature(
+            boltz_seckey=BOLTZ_SECKEY,
+            user_seckey=USER_SECKEY,
+            merkle_root=self.merkle_root,
+            msg32=self.msg32,
+        )
+        self.assertEqual(64, len(sig))
+        self.assertTrue(self._verify(sig, self._output_xonly(self.merkle_root)))
+
+    def test_key_only_taptweak_empty_merkle_root(self):
+        # BIP-86 style key-path (no scripts): empty merkle root must work.
+        sig = cooperative_keypath_signature(
+            boltz_seckey=BOLTZ_SECKEY,
+            user_seckey=USER_SECKEY,
+            merkle_root=b"",
+            msg32=self.msg32,
+        )
+        self.assertTrue(self._verify(sig, self._output_xonly(b"")))
+
+    def test_public_nonce_is_66_bytes(self):
+        signer = MuSig2CoSigner.create(
+            local_seckey=BOLTZ_SECKEY,
+            boltz_pubkey=self.boltz_pub,
+            user_pubkey=self.user_pub,
+            merkle_root=self.merkle_root,
+            msg32=self.msg32,
+        )
+        self.assertEqual(66, len(signer.public_nonce))
+        self.assertEqual(self.boltz_pub, signer.local_pubkey)
+
+    def test_partial_signature_refuses_reuse(self):
+        boltz = MuSig2CoSigner.create(
+            local_seckey=BOLTZ_SECKEY,
+            boltz_pubkey=self.boltz_pub,
+            user_pubkey=self.user_pub,
+            merkle_root=self.merkle_root,
+            msg32=self.msg32,
+        )
+        user = MuSig2CoSigner.create(
+            local_seckey=USER_SECKEY,
+            boltz_pubkey=self.boltz_pub,
+            user_pubkey=self.user_pub,
+            merkle_root=self.merkle_root,
+            msg32=self.msg32,
+        )
+        boltz.partial_signature(counterparty_public_nonce=user.public_nonce)
+        with self.assertRaisesRegex(RuntimeError, "already produced"):
+            boltz.partial_signature(counterparty_public_nonce=user.public_nonce)
+
+    def test_aggregate_rejects_forged_counterparty_partial(self):
+        boltz = MuSig2CoSigner.create(
+            local_seckey=BOLTZ_SECKEY,
+            boltz_pubkey=self.boltz_pub,
+            user_pubkey=self.user_pub,
+            merkle_root=self.merkle_root,
+            msg32=self.msg32,
+        )
+        user = MuSig2CoSigner.create(
+            local_seckey=USER_SECKEY,
+            boltz_pubkey=self.boltz_pub,
+            user_pubkey=self.user_pub,
+            merkle_root=self.merkle_root,
+            msg32=self.msg32,
+        )
+        boltz_partial = boltz.partial_signature(
+            counterparty_public_nonce=user.public_nonce
+        )
+        user_partial = user.partial_signature(
+            counterparty_public_nonce=boltz.public_nonce
+        )
+        forged = bytes([boltz_partial[0] ^ 0x01]) + boltz_partial[1:]
+        with self.assertRaisesRegex(ValueError, "invalid"):
+            user.aggregate(
+                counterparty_public_nonce=boltz.public_nonce,
+                counterparty_partial_sig=forged,
+                counterparty_pubkey=self.boltz_pub,
+                local_partial_sig=user_partial,
+            )
+
+    def test_create_rejects_foreign_seckey(self):
+        stranger = bytes.fromhex(
+            "0000000000000000000000000000000000000000000000000000000000000003"
+        )
+        with self.assertRaisesRegex(ValueError, "does not correspond"):
+            MuSig2CoSigner.create(
+                local_seckey=stranger,
+                boltz_pubkey=self.boltz_pub,
+                user_pubkey=self.user_pub,
+                merkle_root=self.merkle_root,
+                msg32=self.msg32,
+            )
+
+    def test_different_messages_do_not_verify(self):
+        sig = cooperative_keypath_signature(
+            boltz_seckey=BOLTZ_SECKEY,
+            user_seckey=USER_SECKEY,
+            merkle_root=self.merkle_root,
+            msg32=self.msg32,
+        )
+        other = sha256(b"a different sighash")
+        self.assertFalse(
+            self._verify(sig, self._output_xonly(self.merkle_root), msg=other)
+        )
