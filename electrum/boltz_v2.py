@@ -500,7 +500,7 @@ class MuSig2CoSigner:
         )
 
     def partial_signature(self, *, counterparty_public_nonce: bytes) -> bytes:
-        """Return this party's partial signature (33-byte wire form).
+        """Return this party's partial signature (32-byte wire form).
 
         Raises if called more than once: a secret nonce must never be reused.
         """
@@ -595,6 +595,83 @@ def cooperative_keypath_signature(
         counterparty_pubkey=user_pubkey,
         local_partial_sig=boltz_partial,
     )
+
+
+# ---------------------------------------------------------------------------
+# Cooperative spend REST API (Boltz v2) message shapes
+# ---------------------------------------------------------------------------
+#
+# To perform the cooperative key-path spend, the client sends its public nonce
+# and the (unsigned) spending transaction to the server, which answers with its
+# own public nonce and partial signature. Endpoints (relative to the Boltz v2
+# API root):
+#
+#   * reverse swap, user claims:    POST swap/reverse/{id}/claim
+#     body: {"preimage", "pubNonce", "transaction", "index"}
+#   * submarine swap, user refunds: POST swap/submarine/{id}/refund
+#     body: {"pubNonce", "transaction", "index"}
+#
+# Both answer with {"pubNonce": <hex>, "partialSignature": <hex>}.
+
+
+def cooperative_spend_request(
+    *,
+    swap_id: str,
+    is_reverse: bool,
+    pub_nonce: bytes,
+    tx_hex: str,
+    input_index: int,
+    preimage: Optional[bytes] = None,
+) -> Tuple[str, dict]:
+    """Return ``(api_path, json_body)`` for requesting the server's partial
+    signature for a cooperative key-path spend of a Boltz v2 swap.
+
+    For reverse swaps (user claims), ``preimage`` is mandatory: the server
+    needs it to settle the Lightning HTLC, since the key-path spend does not
+    reveal it on-chain. For submarine swaps (user refunds), no preimage exists.
+    """
+    if not swap_id:
+        raise ValueError("swap_id is required for a cooperative spend")
+    if len(pub_nonce) != 66:
+        raise ValueError("pub_nonce must be a 66-byte MuSig2 public nonce")
+    if is_reverse:
+        if preimage is None or len(preimage) != 32:
+            raise ValueError("reverse swap cooperative claim requires the 32-byte preimage")
+        path = f"swap/reverse/{swap_id}/claim"
+        body = {
+            "preimage": preimage.hex(),
+            "pubNonce": pub_nonce.hex(),
+            "transaction": tx_hex,
+            "index": input_index,
+        }
+    else:
+        if preimage is not None:
+            raise ValueError("submarine swap cooperative refund must not include a preimage")
+        path = f"swap/submarine/{swap_id}/refund"
+        body = {
+            "pubNonce": pub_nonce.hex(),
+            "transaction": tx_hex,
+            "index": input_index,
+        }
+    return path, body
+
+
+def parse_cooperative_spend_response(payload: dict) -> Tuple[bytes, bytes]:
+    """Parse the server's answer to a cooperative spend request.
+
+    Returns ``(server_public_nonce, server_partial_sig)``. Raises
+    ``ValueError`` on malformed payloads.
+    """
+    try:
+        pub_nonce = bytes.fromhex(payload["pubNonce"])
+        partial_sig = bytes.fromhex(payload["partialSignature"])
+    except (KeyError, TypeError, ValueError):
+        raise ValueError("invalid cooperative spend response")
+    if len(pub_nonce) != 66:
+        raise ValueError(f"unexpected pubNonce length: {len(pub_nonce)}")
+    if len(partial_sig) != 32:
+        raise ValueError(f"unexpected partialSignature length: {len(partial_sig)}")
+    return pub_nonce, partial_sig
 
 
 # ---------------------------------------------------------------------------

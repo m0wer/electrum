@@ -1,4 +1,5 @@
 import asyncio
+import copy
 import json
 import os
 import ssl
@@ -12,6 +13,7 @@ import attr
 import aiohttp
 
 from electrum_ecc import ECPrivkey
+from electrum_ecc.util import bip340_tagged_hash
 
 import electrum_aionostr as aionostr
 import electrum_aionostr.key
@@ -27,9 +29,13 @@ from .crypto import sha256, ripemd
 from .bitcoin import (script_to_p2wsh, opcodes, dust_threshold, DummyAddress, construct_witness,
                       construct_script, address_to_script)
 from . import bitcoin
+from .boltz_v2 import (
+    CLAIM_LEAF_INDEX, REFUND_LEAF_INDEX, MuSig2CoSigner, SwapTreeV2, aggregate_swap_key,
+    cooperative_spend_request, parse_cooperative_spend_response,
+)
 from .transaction import (
     PartialTxInput, PartialTxOutput, PartialTransaction, Transaction, TxInput, TxOutpoint, script_GetOp,
-    match_script_against_template, OPPushDataGeneric, OPPushDataPubkey, TxOutput,
+    match_script_against_template, OPPushDataGeneric, OPPushDataPubkey, TxOutput, Sighash,
 )
 from .util import (
     log_exceptions, ignore_exceptions, BelowDustLimit, OldTaskGroup, ca_path, gen_nostr_ann_pow,
@@ -200,14 +206,25 @@ class SwapData(StoredObject):
     funding_txid = attr.ib(type=Optional[str])
     spending_txid = attr.ib(type=Optional[str])
     is_redeemed = attr.ib(type=bool)
+    # the following two fields are only set for Boltz v2 taproot (MuSig2) swaps:
+    swap_id = attr.ib(type=Optional[str], default=None)  # server-side swap id, used by the v2 REST API
+    their_pubkey = attr.ib(type=Optional[bytes], converter=hex_to_bytes, default=None)
 
     _funding_prevout = None  # type: Optional[TxOutpoint]  # for RBF
     _payment_hash = None
     _payment_pending = False # for forward swaps
+    _coop_spend_pending = False  # a cooperative key-path spend attempt is in flight
+    _coop_spend_failed = False   # cooperation failed; fall back to script-path spend
+    _coop_spend_txid = None      # type: Optional[str]  # txid of our broadcast cooperative spend
 
     @property
     def payment_hash(self) -> bytes:
         return self._payment_hash
+
+    @property
+    def is_taproot(self) -> bool:
+        """Whether this is a Boltz v2 taproot (MuSig2) swap."""
+        return self.their_pubkey is not None
 
     def is_funded(self) -> bool:
         return self._payment_pending or bool(self.funding_txid)
@@ -520,6 +537,15 @@ class SwapManager(Logger):
 
             if spent_height is not None and spent_height > 0:
                 return
+            if swap.is_taproot and not swap._coop_spend_failed:
+                # Boltz v2 taproot swap: attempt the cheaper and more private
+                # cooperative MuSig2 key-path spend first. If the server does
+                # not cooperate, fall back to the unilateral script-path spend
+                # (claim/refund leaf) on the next callback invocation.
+                if swap._coop_spend_txid is None and not swap._coop_spend_pending:
+                    swap._coop_spend_pending = True
+                    asyncio.create_task(self._cooperative_spend(swap, txin))
+                return
             txin, locktime = self.create_claim_txin(txin=txin, swap=swap)
             if swap.is_reverse and swap.claim_to_output:
                 asyncio.create_task(self._claim_to_output(swap, txin))
@@ -579,6 +605,133 @@ class SwapManager(Logger):
                 await self.wallet.network.broadcast_transaction(tx)
             except Exception:
                 self.logger.exception(f"cannot broadcast swap to output claim tx")
+
+    @staticmethod
+    def _get_swap_pubkeys(swap: SwapData) -> Tuple[bytes, bytes]:
+        """Return (server_pubkey, our_pubkey) of a taproot swap, from the client's PoV."""
+        assert swap.their_pubkey is not None
+        our_pubkey = ECPrivkey(swap.privkey).get_public_key_bytes(compressed=True)
+        return swap.their_pubkey, our_pubkey
+
+    @classmethod
+    def get_swap_tree(cls, swap: SwapData) -> SwapTreeV2:
+        """Reconstruct the Boltz v2 swap tree of a taproot swap."""
+        server_pubkey, our_pubkey = cls._get_swap_pubkeys(swap)
+        claim_pubkey = our_pubkey if swap.is_reverse else server_pubkey
+        refund_pubkey = server_pubkey if swap.is_reverse else our_pubkey
+        return SwapTreeV2.build(
+            is_reverse=swap.is_reverse,
+            preimage_hash=swap.payment_hash,
+            claim_pubkey=claim_pubkey,
+            refund_pubkey=refund_pubkey,
+            locktime=swap.locktime,
+        )
+
+    @classmethod
+    def _taproot_spend_items(cls, swap: SwapData) -> Tuple[bytes, bytes]:
+        """Return (leaf_script, control_block) for the unilateral script-path spend."""
+        tree = cls.get_swap_tree(swap)
+        server_pubkey, our_pubkey = cls._get_swap_pubkeys(swap)
+        internal_xonly = aggregate_swap_key(
+            boltz_pubkey=server_pubkey, user_pubkey=our_pubkey).aggregate_xonly_pubkey()
+        leaf_index = CLAIM_LEAF_INDEX if swap.is_reverse else REFUND_LEAF_INDEX
+        return tree.control_block(internal_xonly_pubkey=internal_xonly, leaf_index=leaf_index)
+
+    @classmethod
+    def _make_taproot_script_path_witness(
+            cls, swap: SwapData, sig: bytes, leaf_script: bytes, control_block: bytes) -> bytes:
+        if swap.is_reverse:  # claim leaf: preimage on top of the sig
+            preimage = swap.preimage or bytes(32)
+            return construct_witness([sig, preimage, leaf_script, control_block])
+        return construct_witness([sig, leaf_script, control_block])  # refund leaf
+
+    @log_exceptions
+    async def _cooperative_spend(self, swap: SwapData, txin: PartialTxInput) -> None:
+        """Attempt the cooperative MuSig2 key-path spend of a taproot swap.
+        On any failure, mark the swap so that _claim_swap falls back to the
+        unilateral script-path spend."""
+        try:
+            tx = await self._create_cooperative_spend_tx(swap, txin)
+            await self.network.broadcast_transaction(tx)
+        except Exception as e:
+            self.logger.info(f'cooperative spend failed for swap {swap.payment_hash.hex()}, '
+                             f'will fall back to script-path spend: {e!r}')
+            swap._coop_spend_failed = True
+        else:
+            swap._coop_spend_txid = tx.txid()
+            swap.spending_txid = tx.txid()
+            self.logger.info(f'cooperative spend broadcast: {swap.spending_txid}')
+        finally:
+            swap._coop_spend_pending = False
+
+    async def _create_cooperative_spend_tx(self, swap: SwapData, txin: PartialTxInput) -> PartialTransaction:
+        """Build the key-path spend of the funding output and have it co-signed
+        by the swap server (two-round MuSig2, over the v2 REST API)."""
+        assert swap.is_taproot
+        txin = copy.deepcopy(txin)
+        txin.script_sig = b''
+        txin.nsequence = 0xffffffff - 2
+        if swap.is_reverse and swap.claim_to_output:
+            address, value = swap.claim_to_output
+        else:
+            address = self.wallet.get_receiving_address()
+            value = txin.value_sats() - self.get_fee_for_txbatcher()
+            if value <= dust_threshold():
+                raise BelowDustLimit()
+        txout = PartialTxOutput.from_address_and_value(address, value)
+        tx = PartialTransaction.from_io([txin], [txout], locktime=0, version=2)
+        # key-path (bip-0341) sighash of the spending tx
+        pre_hash = tx.serialize_preimage(0, sighash=Sighash.DEFAULT)
+        msg32 = bip340_tagged_hash(b'TapSighash', pre_hash)
+        server_pubkey, our_pubkey = self._get_swap_pubkeys(swap)
+        merkle_root = self.get_swap_tree(swap).merkle_root()
+        signer = MuSig2CoSigner.create(
+            local_seckey=swap.privkey,
+            boltz_pubkey=server_pubkey,
+            user_pubkey=our_pubkey,
+            merkle_root=merkle_root,
+            msg32=msg32,
+        )
+        path, body = cooperative_spend_request(
+            swap_id=swap.swap_id,
+            is_reverse=swap.is_reverse,
+            pub_nonce=signer.public_nonce,
+            tx_hex=tx.serialize_to_network(include_sigs=False),
+            input_index=0,
+            preimage=swap.preimage if swap.is_reverse else None,
+        )
+        response = await self._send_cooperative_spend_request(path, body)
+        server_nonce, server_partial_sig = parse_cooperative_spend_response(response)
+        local_partial_sig = signer.partial_signature(counterparty_public_nonce=server_nonce)
+        sig = signer.aggregate(
+            counterparty_public_nonce=server_nonce,
+            counterparty_partial_sig=server_partial_sig,
+            counterparty_pubkey=server_pubkey,
+            local_partial_sig=local_partial_sig,
+        )
+        txin.witness = construct_witness([sig])
+        return tx
+
+    async def _send_cooperative_spend_request(self, path: str, body: dict) -> dict:
+        """POST to the swap server's Boltz v2 REST API. Might raise SwapServerError."""
+        base_url = self.config.SWAPSERVER_URL
+        if not base_url:
+            raise SwapServerError('cooperative spend requires an HTTP swap server (swapserver_url)')
+        try:
+            response = await self.network.async_send_http_on_proxy(
+                'post', base_url.rstrip('/') + '/' + path, json=body, timeout=30)
+        except aiohttp.ClientError as e:
+            self.logger.info(f"swap server errored: {e!r}")
+            raise SwapServerError() from e
+        try:
+            parsed = json.loads(response)
+            if not isinstance(parsed, dict):
+                raise Exception('malformed response, not dict')
+        except Exception as e:
+            raise SwapServerError('failed to parse cooperative spend response') from e
+        if 'error' in parsed:
+            raise SwapServerError(parsed['error'])
+        return parsed
 
     def get_fee_for_txbatcher(self):
         return self._get_tx_fee(self.config.FEE_POLICY_SWAPS)
@@ -1362,14 +1515,22 @@ class SwapManager(Logger):
         """Add some info to a claim txin.
         note: even without signing, this is useful for tx size estimation.
         """
+        txin.script_sig = b''
+        txin.nsequence = 1 if swap.is_reverse else 0xffffffff - 2
+        if swap.is_taproot:
+            # unilateral script-path spend of a Boltz v2 taproot swap
+            leaf_script, control_block = cls._taproot_spend_items(swap)
+            txin.tap_leaf_script = leaf_script  # affects the sighash
+            sig_dummy = b'\x00' * 64  # bip-0340 sig with default sighash type
+            witness = cls._make_taproot_script_path_witness(swap, sig_dummy, leaf_script, control_block)
+            txin.witness_sizehint = len(witness)
+            return
         preimage = swap.preimage if swap.is_reverse else 0
         witness_script = swap.redeem_script
-        txin.script_sig = b''
         txin.witness_script = witness_script
         sig_dummy = b'\x00' * 71  # DER-encoded ECDSA sig, with low S and low R
         witness = [sig_dummy, preimage, witness_script]
         txin.witness_sizehint = len(construct_witness(witness))
-        txin.nsequence = 1 if swap.is_reverse else 0xffffffff - 2
 
     @classmethod
     def create_claim_txin(
@@ -1385,11 +1546,16 @@ class SwapManager(Logger):
             locktime = swap.locktime
         cls.add_txin_info(swap, txin)
         txin.privkey = swap.privkey
-        def make_witness(sig):
-            # preimae not known yet
-            preimage = swap.preimage if swap.is_reverse else 0
-            witness_script = swap.redeem_script
-            return construct_witness([sig, preimage, witness_script])
+        if swap.is_taproot:
+            leaf_script, control_block = cls._taproot_spend_items(swap)
+            def make_witness(sig):
+                return cls._make_taproot_script_path_witness(swap, sig, leaf_script, control_block)
+        else:
+            def make_witness(sig):
+                # preimae not known yet
+                preimage = swap.preimage if swap.is_reverse else 0
+                witness_script = swap.redeem_script
+                return construct_witness([sig, preimage, witness_script])
         txin.make_witness = make_witness
         return txin, locktime
 
