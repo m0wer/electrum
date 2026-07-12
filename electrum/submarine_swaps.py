@@ -158,6 +158,30 @@ def _construct_swap_scriptcode(
     )
 
 
+def _cooperative_spend_dm_request(path: str, body: dict) -> Tuple[str, dict]:
+    """Map a Boltz v2 cooperative-spend REST endpoint to the equivalent
+    nostr DM RPC. The swap id moves from the URL path into the request
+    body; the rest of the body ({pubNonce, transaction, index, preimage?})
+    is unchanged, as is the response shape ({pubNonce, partialSignature}).
+
+        swap/reverse/{id}/claim     -> method 'claimswap'
+        swap/submarine/{id}/refund  -> method 'refundswap'
+    """
+    parts = path.split('/')
+    if len(parts) != 4 or parts[0] != 'swap':
+        raise ValueError(f"unexpected cooperative spend path: {path!r}")
+    _, swap_kind, swap_id, action = parts
+    if (swap_kind, action) == ('reverse', 'claim'):
+        method = 'claimswap'
+    elif (swap_kind, action) == ('submarine', 'refund'):
+        method = 'refundswap'
+    else:
+        raise ValueError(f"unexpected cooperative spend path: {path!r}")
+    request_data = dict(body)
+    request_data['id'] = swap_id
+    return method, request_data
+
+
 class SwapServerError(Exception):
     def __init__(self, message=None):
         self.message = message
@@ -714,10 +738,17 @@ class SwapManager(Logger):
         return tx
 
     async def _send_cooperative_spend_request(self, path: str, body: dict) -> dict:
+        """Request the server's partial signature for a cooperative key-path
+        spend. Routed over the Boltz v2 REST API if an HTTP swap server is
+        configured, otherwise over nostr DMs (the same transport selection as
+        the swap creation requests). Might raise SwapServerError."""
+        if self.config.SWAPSERVER_URL:
+            return await self._send_cooperative_spend_request_http(path, body)
+        return await self._send_cooperative_spend_request_nostr(path, body)
+
+    async def _send_cooperative_spend_request_http(self, path: str, body: dict) -> dict:
         """POST to the swap server's Boltz v2 REST API. Might raise SwapServerError."""
         base_url = self.config.SWAPSERVER_URL
-        if not base_url:
-            raise SwapServerError('cooperative spend requires an HTTP swap server (swapserver_url)')
         try:
             response = await self.network.async_send_http_on_proxy(
                 'post', base_url.rstrip('/') + '/' + path, json=body, timeout=30)
@@ -733,6 +764,18 @@ class SwapManager(Logger):
         if 'error' in parsed:
             raise SwapServerError(parsed['error'])
         return parsed
+
+    async def _send_cooperative_spend_request_nostr(self, path: str, body: dict) -> dict:
+        """Send the cooperative spend request as a nostr DM RPC
+        ('claimswap'/'refundswap'). Might raise SwapServerError."""
+        method, request_data = _cooperative_spend_dm_request(path, body)
+        transport = self.create_transport()
+        async with transport:
+            try:
+                await wait_for2(transport.is_connected.wait(), timeout=30)
+            except asyncio.TimeoutError as e:
+                raise SwapServerError('could not connect to nostr relays for cooperative spend') from e
+            return await transport.send_request_to_server(method, request_data)
 
     def get_fee_for_txbatcher(self):
         return self._get_tx_fee(self.config.FEE_POLICY_SWAPS)

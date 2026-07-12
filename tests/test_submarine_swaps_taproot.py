@@ -42,6 +42,7 @@ from electrum.submarine_swaps import (
     SwapData,
     SwapManager,
     _construct_swap_scriptcode,
+    _cooperative_spend_dm_request,
 )
 from electrum.transaction import (
     PartialTransaction,
@@ -718,3 +719,103 @@ class TestSwapCreation(ElectrumTestCase):
         self.assertEqual(script_to_p2wsh(swap.redeem_script), swap.lockup_address)
         self.assertIs(swap, mgr._swaps[swap.payment_hash.hex()])
 
+
+class TestCooperativeSpendOverNostr(ElectrumTestCase):
+    """The cooperative-spend RPC must route over nostr DMs when no HTTP
+    swap server is configured, mirroring how creation requests are routed."""
+
+    NONCE = b"\x02" * 66
+
+    def test_dm_request_maps_reverse_claim(self):
+        path, body = cooperative_spend_request(
+            swap_id="swap-abc-123", is_reverse=True, pub_nonce=self.NONCE,
+            tx_hex="ab", input_index=0, preimage=PREIMAGE)
+        method, request_data = _cooperative_spend_dm_request(path, body)
+        self.assertEqual("claimswap", method)
+        self.assertEqual("swap-abc-123", request_data["id"])
+        self.assertEqual(self.NONCE.hex(), request_data["pubNonce"])
+        self.assertEqual("ab", request_data["transaction"])
+        self.assertEqual(0, request_data["index"])
+        self.assertEqual(PREIMAGE.hex(), request_data["preimage"])
+        self.assertNotIn("id", body)  # original body is not mutated
+
+    def test_dm_request_maps_submarine_refund(self):
+        path, body = cooperative_spend_request(
+            swap_id="swap-abc-123", is_reverse=False, pub_nonce=self.NONCE,
+            tx_hex="ab", input_index=1)
+        method, request_data = _cooperative_spend_dm_request(path, body)
+        self.assertEqual("refundswap", method)
+        self.assertEqual("swap-abc-123", request_data["id"])
+        self.assertEqual(1, request_data["index"])
+        self.assertNotIn("preimage", request_data)
+
+    def test_dm_request_rejects_unknown_paths(self):
+        for bad in (
+            "swap/reverse/s1/refund",
+            "swap/submarine/s1/claim",
+            "foo/bar",
+            "swap/reverse/s1/claim/x",
+        ):
+            with self.assertRaises(ValueError):
+                _cooperative_spend_dm_request(bad, {})
+
+    async def test_routes_via_nostr_without_http_server(self):
+        sent = []
+
+        class FakeNostrTransport:
+            def __init__(self):
+                self.is_connected = asyncio.Event()
+                self.is_connected.set()
+                self.entered = False
+                self.exited = False
+
+            async def __aenter__(self):
+                self.entered = True
+                return self
+
+            async def __aexit__(self, *args):
+                self.exited = True
+
+            async def send_request_to_server(self, method, request_data):
+                sent.append((method, request_data))
+                return {"pubNonce": "02" * 66, "partialSignature": "03" * 32}
+
+        transport = FakeNostrTransport()
+        mgr = SimpleNamespace(
+            config=SimpleNamespace(SWAPSERVER_URL=None),
+            create_transport=lambda: transport,
+        )
+        mgr._send_cooperative_spend_request_nostr = (
+            lambda path, body: SwapManager._send_cooperative_spend_request_nostr(mgr, path, body))
+        path, body = cooperative_spend_request(
+            swap_id="swap-abc-123", is_reverse=False, pub_nonce=self.NONCE,
+            tx_hex="ab", input_index=0)
+        response = await SwapManager._send_cooperative_spend_request(mgr, path, body)
+        self.assertTrue(transport.entered)
+        self.assertTrue(transport.exited)
+        self.assertEqual(1, len(sent))
+        method, request_data = sent[0]
+        self.assertEqual("refundswap", method)
+        self.assertEqual("swap-abc-123", request_data["id"])
+        self.assertEqual(self.NONCE.hex(), request_data["pubNonce"])
+        self.assertEqual("ab", request_data["transaction"])
+        # the response shape is directly usable by the MuSig2 session
+        parse_cooperative_spend_response(response)
+
+    async def test_prefers_http_when_configured(self):
+        posted = []
+
+        async def http(path, body):
+            posted.append((path, body))
+            return {"pubNonce": "02" * 66, "partialSignature": "03" * 32}
+
+        mgr = SimpleNamespace(
+            config=SimpleNamespace(SWAPSERVER_URL="https://swapserver.example"),
+            _send_cooperative_spend_request_http=http,
+            create_transport=lambda: self.fail("must not create a nostr transport"),
+        )
+        path, body = cooperative_spend_request(
+            swap_id="s1", is_reverse=False, pub_nonce=self.NONCE,
+            tx_hex="ab", input_index=0)
+        await SwapManager._send_cooperative_spend_request(mgr, path, body)
+        self.assertEqual([(path, body)], posted)
