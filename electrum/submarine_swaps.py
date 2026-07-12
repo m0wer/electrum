@@ -30,8 +30,9 @@ from .bitcoin import (script_to_p2wsh, opcodes, dust_threshold, DummyAddress, co
                       construct_script, address_to_script)
 from . import bitcoin
 from .boltz_v2 import (
-    CLAIM_LEAF_INDEX, REFUND_LEAF_INDEX, MuSig2CoSigner, SwapTreeV2, aggregate_swap_key,
-    cooperative_spend_request, parse_cooperative_spend_response,
+    CLAIM_LEAF_INDEX, REFUND_LEAF_INDEX, MuSig2CoSigner, SwapCreationParams, SwapTreeV2,
+    aggregate_swap_key, build_funding_output, cooperative_spend_request,
+    parse_cooperative_spend_response, verify_swap_response,
 )
 from .transaction import (
     PartialTxInput, PartialTxOutput, PartialTransaction, Transaction, TxInput, TxOutpoint, script_GetOp,
@@ -827,6 +828,9 @@ class SwapManager(Logger):
             prepay: bool,
             channels: Optional[Sequence['Channel']] = None,
             min_final_cltv_expiry_delta: Optional[int] = None,
+            swap_id: Optional[str] = None,          # only set for Boltz v2 taproot swaps
+            their_pubkey: Optional[bytes] = None,   # only set for Boltz v2 taproot swaps
+            lockup_address: Optional[str] = None,   # derived from redeem_script if not given
     ) -> Tuple[SwapData, str, Optional[str]]:
         """creates a hold invoice"""
         if payment_hash.hex() in self._swaps:
@@ -879,7 +883,8 @@ class SwapManager(Logger):
             prepay_invoice = None
             prepay_hash = None
 
-        lockup_address = script_to_p2wsh(redeem_script)
+        if lockup_address is None:
+            lockup_address = script_to_p2wsh(redeem_script)
         swap = SwapData(
             redeem_script=redeem_script,
             locktime=locktime,
@@ -894,6 +899,8 @@ class SwapManager(Logger):
             is_redeemed=False,
             funding_txid=None,
             spending_txid=None,
+            swap_id=swap_id,
+            their_pubkey=their_pubkey,
         )
         swap._payment_hash = payment_hash
         self._add_or_reindex_swap(swap, is_new=True)
@@ -942,11 +949,15 @@ class SwapManager(Logger):
         payment_hash: bytes,
         prepay_hash: Optional[bytes] = None,
         claim_to_output: Optional[TxOutput] = None,
+        swap_id: Optional[str] = None,          # only set for Boltz v2 taproot swaps
+        their_pubkey: Optional[bytes] = None,   # only set for Boltz v2 taproot swaps
+        lockup_address: Optional[str] = None,   # derived from redeem_script if not given
     ) -> SwapData:
         if payment_hash.hex() in self._swaps:
             raise Exception("payment_hash already in use")
         assert sha256(preimage) == payment_hash
-        lockup_address = script_to_p2wsh(redeem_script)
+        if lockup_address is None:
+            lockup_address = script_to_p2wsh(redeem_script)
         if claim_to_output is not None:
             # the claim_to_output value needs to be lower than the funding utxo value, otherwise
             # there are no funds left for the fee of the claim tx
@@ -966,6 +977,8 @@ class SwapManager(Logger):
             is_redeemed=False,
             funding_txid=None,
             spending_txid=None,
+            swap_id=swap_id,
+            their_pubkey=their_pubkey,
         )
         if prepay_hash:
             if prepay_hash in self._prepayments:
@@ -1064,6 +1077,11 @@ class SwapManager(Logger):
             "refundPublicKey": refund_pubkey.hex()
         }
         data = await transport.send_request_to_server('createnormalswap', request_data)
+        # a Boltz v2 (taproot/MuSig2) server sends a swapTree and its claim
+        # pubkey instead of a redeemScript; v1 responses are handled unchanged
+        is_v2 = 'swapTree' in data and 'claimPublicKey' in data
+        swap_id = None       # type: Optional[str]
+        their_pubkey = None  # type: Optional[bytes]
         try:
             payment_hash = bytes.fromhex(data["preimageHash"])
             assert len(payment_hash) == 32, len(payment_hash)
@@ -1074,20 +1092,50 @@ class SwapManager(Logger):
             lockup_address = data["address"]
             assert isinstance(lockup_address, str), type(lockup_address)
             assert bitcoin.is_address(lockup_address), lockup_address
-            redeem_script = bytes.fromhex(data["redeemScript"])
+            if is_v2:
+                swap_id = data["id"]
+                assert isinstance(swap_id, str), type(swap_id)
+                their_pubkey = bytes.fromhex(data["claimPublicKey"])
+                assert len(their_pubkey) == 33, len(their_pubkey)
+                swap_tree = data["swapTree"]
+                assert isinstance(swap_tree, dict), type(swap_tree)
+            else:
+                redeem_script = bytes.fromhex(data["redeemScript"])
         except Exception as e:
             self.logger.error(f"failed to parse response from swapserver for createnormalswap: {e!r}")
             raise SwapServerError("failed to parse response from swapserver for createnormalswap") from e
         del data   # parsing done
-        # verify redeem_script is built with our pubkey and preimage
-        _check_swap_scriptcode(
-            redeem_script=redeem_script,
-            lockup_address=lockup_address,
-            payment_hash=payment_hash,
-            locktime=locktime,
-            refund_pubkey=refund_pubkey,
-            claim_pubkey=None,
-        )
+        if is_v2:
+            # trust-but-verify: recompute the swap tree and taproot address from
+            # our own parameters, and refuse the swap (before anything is
+            # persisted) if the server-supplied tree or address does not match
+            tree = verify_swap_response(
+                SwapCreationParams(
+                    is_reverse=False,
+                    preimage_hash=payment_hash,
+                    claim_pubkey=their_pubkey,
+                    refund_pubkey=refund_pubkey,
+                    locktime=locktime,
+                    boltz_pubkey=their_pubkey,
+                    user_pubkey=refund_pubkey,
+                ),
+                expected_address=lockup_address,
+                expected_swap_tree=swap_tree,
+            )
+            # for taproot swaps, the redeem_script field stores the funding
+            # output scriptpubkey; the taproot spend path does not use it
+            _, redeem_script = build_funding_output(
+                tree=tree, boltz_pubkey=their_pubkey, user_pubkey=refund_pubkey)
+        else:
+            # verify redeem_script is built with our pubkey and preimage
+            _check_swap_scriptcode(
+                redeem_script=redeem_script,
+                lockup_address=lockup_address,
+                payment_hash=payment_hash,
+                locktime=locktime,
+                refund_pubkey=refund_pubkey,
+                claim_pubkey=None,
+            )
 
         # check that onchain_amount is not more than what we estimated
         if onchain_amount > expected_onchain_amount_sat:
@@ -1108,6 +1156,9 @@ class SwapManager(Logger):
             our_privkey=refund_privkey,
             prepay=False,
             channels=channels,
+            swap_id=swap_id,
+            their_pubkey=their_pubkey,
+            lockup_address=lockup_address,
             # When the client is doing a normal swap, we create a ln-invoice with larger than usual final_cltv_delta.
             # If the user goes offline after broadcasting the funding tx (but before it is mined and
             # the server claims it), they need to come back online before the held ln-htlc expires (see #8940).
@@ -1235,6 +1286,40 @@ class SwapManager(Logger):
         """
         assert self.network
         assert self.lnwatcher
+        swap, invoice, fee_invoice = await self.request_reverse_swap(
+            transport=transport,
+            lightning_amount_sat=lightning_amount_sat,
+            expected_onchain_amount_sat=expected_onchain_amount_sat,
+            prepayment_sat=prepayment_sat,
+            claim_to_output=claim_to_output,
+        )
+        # initiate fee payment.
+        if fee_invoice:
+            fee_invoice_obj = Invoice.from_bech32(fee_invoice)
+            asyncio.ensure_future(self.lnworker.pay_invoice(fee_invoice_obj))
+        # we return if we detect funding
+        async def wait_for_funding(swap):
+            while swap.funding_txid is None:
+                await asyncio.sleep(0.1)
+        # initiate main payment
+        invoice_obj = Invoice.from_bech32(invoice)
+        tasks = [asyncio.create_task(self.lnworker.pay_invoice(invoice_obj, channels=channels)), asyncio.create_task(wait_for_funding(swap))]
+        await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        return swap.funding_txid
+
+    async def request_reverse_swap(
+            self,
+            *,
+            transport: 'SwapServerTransport',
+            lightning_amount_sat: int,
+            expected_onchain_amount_sat: int,
+            prepayment_sat: int,
+            claim_to_output: Optional[TxOutput] = None,
+    ) -> Tuple[SwapData, str, Optional[str]]:
+        """Request a reverse swap from the server ('createswap'), verify the
+        response and persist the resulting SwapData to the wallet file.
+        Returns (swap, invoice, fee_invoice). Nothing is persisted if any of
+        the verification checks fail."""
         self._sanity_check_swap_costs(
             incoming_sat=expected_onchain_amount_sat, outgoing_sat=lightning_amount_sat)
         privkey = os.urandom(32)
@@ -1250,6 +1335,10 @@ class SwapManager(Logger):
         }
         self.logger.debug(f'rswap: sending request for {lightning_amount_sat}')
         data = await transport.send_request_to_server('createswap', request_data)
+        # a Boltz v2 (taproot/MuSig2) server sends a swapTree and its refund
+        # pubkey instead of a redeemScript; v1 responses are handled unchanged
+        is_v2 = 'swapTree' in data and 'refundPublicKey' in data
+        their_pubkey = None  # type: Optional[bytes]
         try:
             invoice = data['invoice']
             assert isinstance(invoice, str), type(invoice)
@@ -1258,26 +1347,55 @@ class SwapManager(Logger):
             lockup_address = data['lockupAddress']
             assert isinstance(lockup_address, str), type(lockup_address)
             assert bitcoin.is_address(lockup_address), lockup_address
-            redeem_script = bytes.fromhex(data['redeemScript'])
+            if is_v2:
+                their_pubkey = bytes.fromhex(data['refundPublicKey'])
+                assert len(their_pubkey) == 33, len(their_pubkey)
+                swap_tree = data['swapTree']
+                assert isinstance(swap_tree, dict), type(swap_tree)
+            else:
+                redeem_script = bytes.fromhex(data['redeemScript'])
             locktime = data['timeoutBlockHeight']
             assert isinstance(locktime, int), type(locktime)
             onchain_amount = data["onchainAmount"]
             assert isinstance(onchain_amount, int), type(onchain_amount)
             response_id = data['id']
+            assert isinstance(response_id, str), type(response_id)
         except Exception as e:
             self.logger.error(f"failed to parse response from swapserver for createswap: {e!r}")
             raise SwapServerError("failed to parse response from swapserver for createswap") from e
         del data  # parsing done
         self.logger.debug(f'rswap: {response_id=}')
-        # verify redeem_script is built with our pubkey and preimage
-        _check_swap_scriptcode(
-            redeem_script=redeem_script,
-            lockup_address=lockup_address,
-            payment_hash=payment_hash,
-            locktime=locktime,
-            refund_pubkey=None,
-            claim_pubkey=our_pubkey,
-        )
+        if is_v2:
+            # trust-but-verify: recompute the swap tree and taproot address from
+            # our own parameters, and refuse the swap (before anything is
+            # persisted) if the server-supplied tree or address does not match
+            tree = verify_swap_response(
+                SwapCreationParams(
+                    is_reverse=True,
+                    preimage_hash=payment_hash,
+                    claim_pubkey=our_pubkey,
+                    refund_pubkey=their_pubkey,
+                    locktime=locktime,
+                    boltz_pubkey=their_pubkey,
+                    user_pubkey=our_pubkey,
+                ),
+                expected_address=lockup_address,
+                expected_swap_tree=swap_tree,
+            )
+            # for taproot swaps, the redeem_script field stores the funding
+            # output scriptpubkey; the taproot spend path does not use it
+            _, redeem_script = build_funding_output(
+                tree=tree, boltz_pubkey=their_pubkey, user_pubkey=our_pubkey)
+        else:
+            # verify redeem_script is built with our pubkey and preimage
+            _check_swap_scriptcode(
+                redeem_script=redeem_script,
+                lockup_address=lockup_address,
+                payment_hash=payment_hash,
+                locktime=locktime,
+                refund_pubkey=None,
+                claim_pubkey=our_pubkey,
+            )
         # check that the onchain amount is what we expected
         if onchain_amount < expected_onchain_amount_sat:
             raise Exception(f"rswap check failed: onchain_amount is less than what we expected: "
@@ -1316,20 +1434,11 @@ class SwapManager(Logger):
             onchain_amount_sat=onchain_amount,
             lightning_amount_sat=lightning_amount_sat,
             claim_to_output=claim_to_output,
+            swap_id=response_id if is_v2 else None,
+            their_pubkey=their_pubkey,
+            lockup_address=lockup_address,
         )
-        # initiate fee payment.
-        if fee_invoice:
-            fee_invoice_obj = Invoice.from_bech32(fee_invoice)
-            asyncio.ensure_future(self.lnworker.pay_invoice(fee_invoice_obj))
-        # we return if we detect funding
-        async def wait_for_funding(swap):
-            while swap.funding_txid is None:
-                await asyncio.sleep(0.1)
-        # initiate main payment
-        invoice_obj = Invoice.from_bech32(invoice)
-        tasks = [asyncio.create_task(self.lnworker.pay_invoice(invoice_obj, channels=channels)), asyncio.create_task(wait_for_funding(swap))]
-        await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-        return swap.funding_txid
+        return swap, invoice, fee_invoice
 
     def _add_or_reindex_swap(self, swap: SwapData, *, is_new: bool) -> None:
         with self.swaps_lock:

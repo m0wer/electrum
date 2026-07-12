@@ -17,13 +17,15 @@ Three things are pinned down here, each with a non-circular check:
   verify against the taptweaked funding output key).
 """
 
+import asyncio
 import hashlib
+import threading
 from types import SimpleNamespace
 
 import electrum_ecc as ecc
 
 from electrum import bitcoin
-from electrum.bitcoin import construct_witness, taproot_output_script
+from electrum.bitcoin import construct_witness, script_to_p2wsh, taproot_output_script
 from electrum.boltz_v2 import (
     MuSig2CoSigner,
     SwapTreeV2,
@@ -31,10 +33,16 @@ from electrum.boltz_v2 import (
     build_funding_output,
     cooperative_spend_request,
     parse_cooperative_spend_response,
+    serialize_swap_tree,
     taptweaked_keyagg_cache,
 )
 from electrum.crypto import sha256
-from electrum.submarine_swaps import SwapData, SwapManager
+from electrum.submarine_swaps import (
+    MIN_FINAL_CLTV_DELTA_FOR_CLIENT,
+    SwapData,
+    SwapManager,
+    _construct_swap_scriptcode,
+)
 from electrum.transaction import (
     PartialTransaction,
     PartialTxInput,
@@ -446,3 +454,267 @@ class TestCooperativeSpendMessages(ElectrumTestCase):
             parse_cooperative_spend_response(
                 {"pubNonce": "02" * 66, "partialSignature": "03" * 31}
             )
+
+
+# ---------------------------------------------------------------------------
+# Creation flow (client side): v2 responses must be verified before anything
+# is persisted, and the v2 fields (swap_id, their_pubkey) must be persisted
+# so the taproot spend path becomes reachable. v1 responses keep flowing
+# through the untouched v1 path.
+# ---------------------------------------------------------------------------
+
+LOCAL_HEIGHT = LOCKTIME - 80
+LIGHTNING_AMOUNT = ONCHAIN_AMOUNT
+
+
+def _silent_logger():
+    return SimpleNamespace(
+        info=lambda *a, **k: None,
+        debug=lambda *a, **k: None,
+        error=lambda *a, **k: None,
+        warning=lambda *a, **k: None,
+    )
+
+
+def _fake_lnaddr(payment_hash: bytes):
+    return SimpleNamespace(
+        paymenthash=payment_hash,
+        get_amount_sat=lambda: LIGHTNING_AMOUNT,
+        get_min_final_cltv_delta=lambda: MIN_FINAL_CLTV_DELTA_FOR_CLIENT,
+    )
+
+
+class TestSwapCreation(ElectrumTestCase):
+    """request_normal_swap / request_reverse_swap against a fake server:
+    real verification and persistence, fake network/lnworker plumbing."""
+
+    def _creation_manager(self, server):
+        is_initialized = asyncio.Event()
+        is_initialized.set()
+        mgr = SimpleNamespace(
+            logger=_silent_logger(),
+            is_initialized=is_initialized,
+            network=SimpleNamespace(
+                get_local_height=lambda: LOCAL_HEIGHT,
+                blockchain=lambda: SimpleNamespace(is_tip_stale=lambda: False),
+            ),
+            swaps_lock=threading.Lock(),
+            _swaps={},
+            _swaps_by_funding_outpoint={},
+            _swaps_by_lockup_address={},
+            _prepayments={},
+            lnworker=SimpleNamespace(
+                add_payment_info_for_hold_invoice=lambda payment_hash, **kw: None,
+                get_payment_info=lambda payment_hash, direction: SimpleNamespace(
+                    payment_hash=payment_hash),
+                get_bolt11_invoice=lambda **kw: (
+                    _fake_lnaddr(kw['payment_info'].payment_hash),
+                    "lnfake:" + kw['payment_info'].payment_hash.hex(),
+                ),
+                _check_bolt11_invoice=lambda inv: _fake_lnaddr(
+                    bytes.fromhex(inv.split(':')[1])),
+            ),
+            add_lnwatcher_callback=lambda swap: None,
+        )
+        mgr._sanity_check_swap_costs = lambda **kw: SwapManager._sanity_check_swap_costs(mgr, **kw)
+        mgr._add_or_reindex_swap = lambda swap, *, is_new: SwapManager._add_or_reindex_swap(
+            mgr, swap, is_new=is_new)
+        mgr.add_normal_swap = lambda **kw: SwapManager.add_normal_swap(mgr, **kw)
+        mgr.add_reverse_swap = lambda **kw: SwapManager.add_reverse_swap(mgr, **kw)
+        transport = SimpleNamespace(send_request_to_server=server)
+        return mgr, transport
+
+    @staticmethod
+    def _v2_normal_server(tamper=None):
+        async def server(method, request_data):
+            assert method == 'createnormalswap'
+            refund_pubkey = bytes.fromhex(request_data['refundPublicKey'])
+            tree = SwapTreeV2.build(
+                is_reverse=False,
+                preimage_hash=PREIMAGE_HASH,
+                claim_pubkey=BOLTZ_PUBKEY,
+                refund_pubkey=refund_pubkey,
+                locktime=LOCKTIME,
+            )
+            internal, _ = build_funding_output(
+                tree=tree, boltz_pubkey=BOLTZ_PUBKEY, user_pubkey=refund_pubkey)
+            response = {
+                "id": "swap-v2-normal",
+                "preimageHash": PREIMAGE_HASH.hex(),
+                "claimPublicKey": BOLTZ_PUBKEY.hex(),
+                "timeoutBlockHeight": LOCKTIME,
+                "address": tree.funding_address(internal_xonly_pubkey=internal),
+                "swapTree": serialize_swap_tree(tree),
+                "expectedAmount": ONCHAIN_AMOUNT,
+            }
+            if tamper is not None:
+                tamper(response)
+            return response
+        return server
+
+    @staticmethod
+    def _v2_reverse_server(tamper=None):
+        async def server(method, request_data):
+            assert method == 'createswap'
+            payment_hash = bytes.fromhex(request_data['preimageHash'])
+            claim_pubkey = bytes.fromhex(request_data['claimPublicKey'])
+            tree = SwapTreeV2.build(
+                is_reverse=True,
+                preimage_hash=payment_hash,
+                claim_pubkey=claim_pubkey,
+                refund_pubkey=BOLTZ_PUBKEY,
+                locktime=LOCKTIME,
+            )
+            internal, _ = build_funding_output(
+                tree=tree, boltz_pubkey=BOLTZ_PUBKEY, user_pubkey=claim_pubkey)
+            response = {
+                "id": "swap-v2-reverse",
+                "invoice": "lnfake:" + payment_hash.hex(),
+                "refundPublicKey": BOLTZ_PUBKEY.hex(),
+                "lockupAddress": tree.funding_address(internal_xonly_pubkey=internal),
+                "swapTree": serialize_swap_tree(tree),
+                "timeoutBlockHeight": LOCKTIME,
+                "onchainAmount": ONCHAIN_AMOUNT,
+            }
+            if tamper is not None:
+                tamper(response)
+            return response
+        return server
+
+    async def _request_normal(self, mgr, transport):
+        return await SwapManager.request_normal_swap(
+            mgr,
+            transport=transport,
+            lightning_amount_sat=LIGHTNING_AMOUNT,
+            expected_onchain_amount_sat=ONCHAIN_AMOUNT,
+        )
+
+    async def _request_reverse(self, mgr, transport):
+        return await SwapManager.request_reverse_swap(
+            mgr,
+            transport=transport,
+            lightning_amount_sat=LIGHTNING_AMOUNT,
+            expected_onchain_amount_sat=ONCHAIN_AMOUNT,
+            prepayment_sat=0,
+        )
+
+    def _assert_taproot_swap_persisted(self, mgr, swap):
+        self.assertTrue(swap.is_taproot)
+        self.assertIs(swap, mgr._swaps[swap.payment_hash.hex()])
+        self.assertIs(swap, mgr._swaps_by_lockup_address[swap.lockup_address])
+        # the lockup address is the taproot funding address, and redeem_script
+        # stores the funding output scriptpubkey (unused by the taproot path)
+        our_pubkey = ecc.ECPrivkey(swap.privkey).get_public_key_bytes(compressed=True)
+        tree = SwapManager.get_swap_tree(swap)
+        _internal, spk = build_funding_output(
+            tree=tree, boltz_pubkey=BOLTZ_PUBKEY, user_pubkey=our_pubkey)
+        self.assertEqual(spk, swap.redeem_script)
+        self.assertEqual(spk, bitcoin.address_to_script(swap.lockup_address))
+
+    async def test_normal_swap_v2_creation_persists_v2_fields(self):
+        mgr, transport = self._creation_manager(self._v2_normal_server())
+        swap, invoice = await self._request_normal(mgr, transport)
+        self.assertEqual("swap-v2-normal", swap.swap_id)
+        self.assertEqual(BOLTZ_PUBKEY, swap.their_pubkey)
+        self.assertFalse(swap.is_reverse)
+        self.assertEqual(PREIMAGE_HASH, swap.payment_hash)
+        self._assert_taproot_swap_persisted(mgr, swap)
+
+    async def test_normal_swap_v2_tampered_tree_refused_nothing_persisted(self):
+        def tamper(response):
+            leaf = response["swapTree"]["claimLeaf"]
+            out = bytearray(bytes.fromhex(leaf["output"]))
+            out[-1] ^= 0x01
+            leaf["output"] = out.hex()
+        mgr, transport = self._creation_manager(self._v2_normal_server(tamper))
+        with self.assertRaisesRegex(ValueError, "swap tree mismatch"):
+            await self._request_normal(mgr, transport)
+        self.assertEqual({}, mgr._swaps)
+        self.assertEqual({}, mgr._swaps_by_lockup_address)
+
+    async def test_normal_swap_v2_tampered_address_refused_nothing_persisted(self):
+        def tamper(response):
+            # a valid taproot address, but not the one matching our tree
+            other_tree = _build_tree(is_reverse=False)
+            internal, _ = build_funding_output(
+                tree=other_tree, boltz_pubkey=BOLTZ_PUBKEY, user_pubkey=USER_PUBKEY)
+            response["address"] = other_tree.funding_address(internal_xonly_pubkey=internal)
+        mgr, transport = self._creation_manager(self._v2_normal_server(tamper))
+        with self.assertRaisesRegex(ValueError, "address mismatch"):
+            await self._request_normal(mgr, transport)
+        self.assertEqual({}, mgr._swaps)
+
+    async def test_normal_swap_v1_response_unchanged(self):
+        async def server(method, request_data):
+            assert method == 'createnormalswap'
+            refund_pubkey = bytes.fromhex(request_data['refundPublicKey'])
+            redeem_script = _construct_swap_scriptcode(
+                payment_hash=PREIMAGE_HASH,
+                locktime=LOCKTIME,
+                refund_pubkey=refund_pubkey,
+                claim_pubkey=BOLTZ_PUBKEY,
+            )
+            return {
+                "preimageHash": PREIMAGE_HASH.hex(),
+                "expectedAmount": ONCHAIN_AMOUNT,
+                "timeoutBlockHeight": LOCKTIME,
+                "address": script_to_p2wsh(redeem_script),
+                "redeemScript": redeem_script.hex(),
+            }
+        mgr, transport = self._creation_manager(server)
+        swap, invoice = await self._request_normal(mgr, transport)
+        self.assertFalse(swap.is_taproot)
+        self.assertIsNone(swap.swap_id)
+        self.assertIsNone(swap.their_pubkey)
+        self.assertEqual(script_to_p2wsh(swap.redeem_script), swap.lockup_address)
+        self.assertIs(swap, mgr._swaps[PREIMAGE_HASH.hex()])
+
+    async def test_reverse_swap_v2_creation_persists_v2_fields(self):
+        mgr, transport = self._creation_manager(self._v2_reverse_server())
+        swap, invoice, fee_invoice = await self._request_reverse(mgr, transport)
+        self.assertEqual("swap-v2-reverse", swap.swap_id)
+        self.assertEqual(BOLTZ_PUBKEY, swap.their_pubkey)
+        self.assertTrue(swap.is_reverse)
+        self.assertIsNone(fee_invoice)
+        self.assertEqual(sha256(swap.preimage), swap.payment_hash)
+        self._assert_taproot_swap_persisted(mgr, swap)
+
+    async def test_reverse_swap_v2_tampered_tree_refused_nothing_persisted(self):
+        def tamper(response):
+            leaf = response["swapTree"]["refundLeaf"]
+            out = bytearray(bytes.fromhex(leaf["output"]))
+            out[-1] ^= 0x01
+            leaf["output"] = out.hex()
+        mgr, transport = self._creation_manager(self._v2_reverse_server(tamper))
+        with self.assertRaisesRegex(ValueError, "swap tree mismatch"):
+            await self._request_reverse(mgr, transport)
+        self.assertEqual({}, mgr._swaps)
+        self.assertEqual({}, mgr._swaps_by_lockup_address)
+
+    async def test_reverse_swap_v1_response_unchanged(self):
+        async def server(method, request_data):
+            assert method == 'createswap'
+            payment_hash = bytes.fromhex(request_data['preimageHash'])
+            claim_pubkey = bytes.fromhex(request_data['claimPublicKey'])
+            redeem_script = _construct_swap_scriptcode(
+                payment_hash=payment_hash,
+                locktime=LOCKTIME,
+                refund_pubkey=BOLTZ_PUBKEY,
+                claim_pubkey=claim_pubkey,
+            )
+            return {
+                "id": payment_hash.hex(),
+                "invoice": "lnfake:" + payment_hash.hex(),
+                "lockupAddress": script_to_p2wsh(redeem_script),
+                "redeemScript": redeem_script.hex(),
+                "timeoutBlockHeight": LOCKTIME,
+                "onchainAmount": ONCHAIN_AMOUNT,
+            }
+        mgr, transport = self._creation_manager(server)
+        swap, invoice, fee_invoice = await self._request_reverse(mgr, transport)
+        self.assertFalse(swap.is_taproot)
+        self.assertIsNone(swap.swap_id)
+        self.assertIsNone(swap.their_pubkey)
+        self.assertEqual(script_to_p2wsh(swap.redeem_script), swap.lockup_address)
+        self.assertIs(swap, mgr._swaps[swap.payment_hash.hex()])
+
